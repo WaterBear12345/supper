@@ -96,6 +96,9 @@ li.sub{font:600 18px var(--disp);color:var(--rim);padding-top:20px}
 .f{display:block;margin-bottom:20px}.f>span{display:block;font:600 18px var(--disp);margin-bottom:6px}.f>span+small{margin:-4px 0 8px}.f input+small{margin-top:5px}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:14px}
 .seg{display:grid;grid-template-columns:1fr 1fr;border:2px solid var(--rim);border-radius:26px;margin-bottom:24px;overflow:hidden}
+.seg.three{grid-template-columns:1fr 1fr 1fr}
+.photo{display:block;width:100%;aspect-ratio:3/2;object-fit:cover;border-radius:16px;margin-top:8px;background:var(--line)}.form .photo{margin:0}.photo[hidden]{display:none}
+.err{color:var(--tomato);margin-top:16px}
 .seg button{min-height:46px;font:600 17px var(--disp);color:var(--rim)}.seg [aria-pressed=true]{background:var(--rim);color:var(--enamel)}
 
 .addrow{display:flex;gap:10px;align-items:center}.addrow input{border-radius:25px!important;padding-inline:20px!important}
@@ -287,6 +290,75 @@ function parseRecipe(raw){
 }
 if (typeof module !== 'undefined') module.exports = {parseIng, parseRecipe, nameKey, fmtQty, minutesIn};
 
+/* ---------- Recipes from a link ---------- */
+// The address of the Cloudflare helper in helper/worker.js. While empty, the Link option stays hidden.
+const HELPER = '';
+const list = x => x==null ? [] : Array.isArray(x) ? x : [x];
+// Recipe data often has HTML in it, sometimes encoded twice. DOMParser never runs or loads any of it.
+function plain(s){
+  const strip = t => new DOMParser().parseFromString(t.replace(/<br\s*\/?>|<\/(?:p|li|div|h\d)>/gi,'\n'), 'text/html').body.textContent;
+  s = strip(String(s ?? '')); if (/&(?:#\w+|[a-z]+\d*);/i.test(s)) s = strip(s);
+  return s.replace(/[\u200b\ufeff]/g,'').replace(/\u00a0/g,' ').trim();
+}
+const oneLine = s => plain(s).replace(/\s+/g,' ');
+function isoMinutes(d){
+  const m = String(d||'').match(/^P(?:([\d.]+)D)?(?:T(?:([\d.]+)H)?(?:([\d.]+)M)?(?:[\d.]+S)?)?$/i);
+  return m ? Math.round((+m[1]||0)*1440 + (+m[2]||0)*60 + (+m[3]||0)) : minutesIn(String(d||''));
+}
+function findRecipes(x, out=[], depth=0){
+  if (!x || typeof x!=='object' || depth>12) return out;
+  if (!Array.isArray(x) && list(x['@type']).some(t=>/(?:^|\/|:)Recipe$/.test(t))) out.push(x);
+  Object.values(x).forEach(v => findRecipes(v, out, depth+1));
+  return out;
+}
+function stepsFrom(x){
+  return list(x).flatMap(s => {
+    if (typeof s==='string') return linesOf(plain(s));
+    if (!s || typeof s!=='object') return [];
+    const inner = s.itemListElement;
+    if (list(s['@type']).some(t=>/HowToStep$/.test(t)) || !inner) return [oneLine(s.text || s.description || (inner ? stepsFrom(inner).join(' ') : s.name))];
+    const name = oneLine(s.name).replace(/:$/,'');
+    return [...(name && name.length<58 ? [name+':'] : []), ...stepsFrom(inner)];
+  }).map(l => isHead(l) ? l : l.replace(STEPNUM,'')).filter(Boolean);
+}
+function recipeFrom(blocks){
+  const found = blocks.flatMap(b => {
+    b = b.replace(/^\s*(?:<!--|\/\/\s*<!\[CDATA\[|<!\[CDATA\[)|(?:-->|(?:\/\/\s*)?\]\]>)\s*$/g,'');
+    try { return findRecipes(JSON.parse(b)) } catch {}
+    // Some sites leave raw line breaks inside the text
+    try { return findRecipes(JSON.parse(b.replace(/[\u0000-\u001f]+/g,' '))) } catch { return [] }
+  });
+  const ings = r => list(r.recipeIngredient ?? r.ingredients).flatMap(i => typeof i==='string' ? linesOf(plain(i)).map(l=>l.replace(/\s+/g,' ').replace(/\(\s*,\s*/g,'(')) : []);
+  const r = found.sort((a,b)=>ings(b).length-ings(a).length)[0]; if (!r) return null;
+  let steps = stepsFrom(r.recipeInstructions);
+  if (steps.filter(isHead).length===1 && isHead(steps[0])) steps = steps.slice(1);
+  const yields = list(r.recipeYield ?? r.yield).map(y=>String(y?.value ?? y)), dozen = yields.join(' ').match(/(\d+)\s*dozen/i);
+  const serves = dozen ? String(dozen[1]*12) : yields.map(y=>y.match(/\d+/)?.[0]).find(Boolean) || '';
+  const time = isoMinutes(r.totalTime) || isoMinutes(r.prepTime)+isoMinutes(r.cookTime);
+  const img = list(r.image).map(i=>typeof i==='string' ? i : list(i?.url)[0] || i?.contentUrl).find(u=>/^(?:https?:)?\/\//i.test(u||'')) || '';
+  return {title:oneLine(r.name || r.headline).slice(0,120), serves, time:time?String(time):'', ingredients:ings(r).join('\n'), steps:steps.join('\n'),
+    notes:'', photo:plain(img).replace(/^(?:http:)?\/\//i,'https://')};
+}
+const linkIn = t => {
+  t = t.trim(); const m = t.match(/https?:\/\/\S+/i);
+  return m ? m[0].replace(/[).,]+$/,'') : /^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(t) ? 'https://'+t : '';
+};
+const LINK_ERR = {
+  link:"That doesn't look like a link to a recipe. Copy it again and try once more.",
+  missing:"That page doesn't exist any more. Check the link.",
+  norecipe:"Supper couldn't find a recipe on that page. Copy the recipe's text and use Paste instead.",
+  blocked:"That website won't let Supper read it. Copy the recipe's text and use Paste instead.",
+  unreachable:"That website didn't answer. Try again, or copy the recipe's text and use Paste.",
+  offline:"Supper couldn't fetch that. Check your connection and try again."
+};
+async function fetchRecipe(url){
+  let j;
+  try { const res = await fetch(HELPER+'?url='+encodeURIComponent(url), {signal:AbortSignal.timeout?.(20000)}); j = await res.json() } catch { return {error:'offline'} }
+  if (!Array.isArray(j.blocks)) return {error:LINK_ERR[j.error] ? j.error : 'offline'};
+  const r = recipeFrom(j.blocks);
+  return r && (r.ingredients || r.steps) ? {r} : {error:'norecipe'};
+}
+
 /* ---------- Storage ---------- */
 const KEY = 'supper.data', DRAFT = 'supper.draft', SKIP = 'supper.browser';
 const read = k => { try { return JSON.parse(localStorage.getItem(k)) } catch { return null } };
@@ -357,7 +429,7 @@ function rows(){
 function vList(){
   if (!db.recipes.length) return `<header class="top"><h1>Recipes</h1></header>
     <main class="empty">${plate(0,true)}<h2>Nothing on the menu yet</h2>
-    <p>Type in a favourite, or copy a recipe from a website and paste the lot. Supper sorts out the ingredients and steps.</p>
+    <p>${HELPER?'Paste a link to a recipe you like, or type in a favourite.':'Type in a favourite, or copy a recipe from a website and paste the lot.'} Supper sorts out the ingredients and steps.</p>
     <a class="btn" href="#/new">Add your first recipe</a></main>`;
   const all = {}; db.recipes.forEach(r=>tagsOf(r).forEach(t=>all[t.toLowerCase()] ??= t));
   const tags = Object.values(all).sort((a,b)=>a.localeCompare(b));
@@ -381,7 +453,7 @@ function vRecipe(id){
     <button class="ic heart" data-act="fav" data-id="${id}" aria-label="Favourite" aria-pressed="${!!r.fav}">${icon('heart')}</button>
     <button class="ic" data-act="send" data-id="${id}" aria-label="Send recipe">${icon('more')}</button>
     <a class="txt" href="#/edit/${id}">Edit</a></header>
-  <main class="recipe"><div class="head">${+r.time?plate(r.time,true):''}<div dir="auto"><h1>${esc(r.title)}</h1>${r.serves?`<p>Serves ${esc(r.serves)}</p>`:''}</div></div>
+  <main class="recipe">${safeLink(r.photo)?`<img class="photo" src="${esc(r.photo)}" alt="" referrerpolicy="no-referrer">`:''}<div class="head">${+r.time?plate(r.time,true):''}<div dir="auto"><h1>${esc(r.title)}</h1>${r.serves?`<p>Serves ${esc(r.serves)}</p>`:''}</div></div>
   ${linesOf(r.ingredients).length?`<section><h2>Ingredients</h2><ul class="ings">${linesOf(r.ingredients).map(l=>isHead(l)?`<li class="sub" dir="auto">${esc(l.slice(0,-1))}</li>`:`<li dir="auto">${esc(l)}</li>`).join('')}</ul>
   <button class="btn line" data-act="pick" data-id="${id}">Add to shopping list</button></section>`:''}
   ${linesOf(r.steps).length?`<section><h2>Method</h2><ol class="steps">${linesOf(r.steps).map(l=>isHead(l)&&l.length<60?`<li class="sub" dir="auto">${esc(l.slice(0,-1))}</li>`:`<li><b>${++n}</b><span dir="auto">${esc(l)}</span></li>`).join('')}</ol></section>`:''}
@@ -397,22 +469,25 @@ function asText(r){
 
 /* ---------- Add and edit ---------- */
 let mode = 'type';
-const F = ['title','serves','time','tags','ingredients','steps','notes','link'];
+const F = ['title','serves','time','tags','ingredients','steps','notes','link','photo'];
 function vEdit(id){
   const r = id ? find(id) : null; if (id && !r) { go('/'); return '' }
   const d = read(DRAFT), mine = d && d.id===(id||'');
   const v = mine ? d.v : (r || {});
-  if (!mine) mode = 'type'; else if (d.mode) mode = d.mode;
+  if (!mine) mode = HELPER && !id ? 'link' : 'type'; else if (d.mode) mode = d.mode;
   const known = [...new Set(db.recipes.flatMap(tagsOf))].slice(0,12);
-  const pasting = !id && mode==='paste';
+  const pasting = !id && mode==='paste', linking = !id && mode==='link' && !!HELPER, typing = !pasting && !linking;
+  const seg = (m,l,on) => `<button data-act="mode" data-v="${m}" aria-pressed="${on}">${l}</button>`;
   const field = (k,l,h,attrs='') => `<label class="f"><span>${l}</span><input id="f-${k}" dir="auto" value="${esc(v[k])}" ${attrs}>${h?`<small>${h}</small>`:''}</label>`;
   const area = (k,l,h,rowsN,ph) => `<label class="f"><span>${l}</span>${h?`<small>${h}</small>`:''}<textarea id="f-${k}" dir="auto" rows="${rowsN}" placeholder="${esc(ph||'')}">${esc(v[k])}</textarea></label>`;
-  return `<header class="bar"><button class="txt" data-act="cancel" data-id="${id||''}">Cancel</button><b>${id?'Edit recipe':'New recipe'}</b>${pasting?'<span class="gap"></span>':`<button class="txt strong" data-act="save" data-id="${id||''}">Save</button>`}</header>
+  return `<header class="bar"><button class="txt" data-act="cancel" data-id="${id||''}">Cancel</button><b>${id?'Edit recipe':'New recipe'}</b>${!typing?'<span class="gap"></span>':`<button class="txt strong" data-act="save" data-id="${id||''}">Save</button>`}</header>
   <main class="form" id="form" data-id="${id||''}">
-  ${id?'':`<div class="seg" role="group" aria-label="How to add"><button data-act="mode" data-v="type" aria-pressed="${!pasting}">Type it in</button><button data-act="mode" data-v="paste" aria-pressed="${pasting}">Paste it</button></div>`}
-  ${pasting?`<label class="f"><span>Paste the whole recipe</span><small>On the website, select from the title to the last step and copy. Extra bits are fine.</small><textarea id="f-raw" dir="auto" rows="13" placeholder="Lemon pasta&#10;&#10;Ingredients&#10;200g spaghetti&#10;1 lemon&#10;…">${esc(v.raw)}</textarea></label>
+  ${id?'':`<div class="seg${HELPER?' three':''}" role="group" aria-label="How to add">${HELPER?seg('link','Link',linking)+seg('paste','Paste',pasting)+seg('type','Type',typing):seg('type','Type it in',typing)+seg('paste','Paste it',pasting)}</div>`}
+  ${linking?`<label class="f"><span>Paste a link</span><small>On the recipe's page, tap Share, then Copy.</small><input id="f-url" type="text" inputmode="url" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="off" enterkeyhint="go" placeholder="https://" value="${esc(v.url)}"></label>
+    <button class="btn" data-act="getlink">Get the recipe</button><p class="err" id="linkerr" role="alert"></p>`
+  :pasting?`<label class="f"><span>Paste the whole recipe</span><small>On the website, select from the title to the last step and copy. Extra bits are fine.</small><textarea id="f-raw" dir="auto" rows="13" placeholder="Lemon pasta&#10;&#10;Ingredients&#10;200g spaghetti&#10;1 lemon&#10;…">${esc(v.raw)}</textarea></label>
     <button class="btn" data-act="sort">Sort into a recipe</button>`
-  :`${field('title','Name','','autocapitalize="sentences" autocomplete="off"')}
+  :`${safeLink(v.photo)?`<div class="f" id="photobox"><img class="photo" src="${esc(v.photo)}" alt="" referrerpolicy="no-referrer"><button type="button" class="txt" data-act="nophoto">Remove photo</button></div>`:''}<input id="f-photo" type="hidden" value="${esc(v.photo)}">${field('title','Name','','autocapitalize="sentences" autocomplete="off"')}
     <div class="two">${field('serves','Serves','','inputmode="numeric" autocomplete="off" maxlength="12"')}${field('time','Minutes','','inputmode="numeric" autocomplete="off" maxlength="5"')}</div>
     ${area('ingredients','Ingredients','One per line. End a line with a colon to make it a heading.',7,'200g spaghetti\n1 lemon\n50g parmesan, grated')}
     ${area('steps','Method','One step per line. The numbers get added for you.',7,'Boil the pasta.\nZest and juice the lemon.')}
@@ -427,7 +502,7 @@ function vEdit(id){
 function formVals(){
   const d = read(DRAFT), id = $('#form').dataset.id;
   const v = d && d.id===id ? {...d.v} : (id ? {...find(id)} : {});
-  [...F,'raw'].forEach(k => { const e = $('#f-'+k); if (e) v[k] = e.value });
+  [...F,'raw','url'].forEach(k => { const e = $('#f-'+k); if (e) v[k] = e.value });
   return v;
 }
 // Kept as she types, so switching to Safari to copy something never loses it
@@ -539,8 +614,25 @@ const A = {
   shareapp(){ share({title:'Supper', text:'Supper, an app for your recipes', url:appURL()}, appURL()) },
   pick(b){ openPick(b.dataset.id) },
   mode(b){ mode = b.dataset.v; keepDraft(); render() },
+  async getlink(){
+    const box = $('#f-url'), btn = $('[data-act=getlink]'), url = linkIn(box.value), err = $('#linkerr');
+    if (btn.disabled) return;
+    if (!url){ err.textContent = LINK_ERR.link; return }
+    err.textContent = ''; btn.disabled = true; btn.textContent = 'Getting the recipe…'; box.readOnly = true;
+    const {r, error} = await fetchRecipe(url);
+    if (!btn.isConnected) return; // cancelled or switched away while waiting
+    const old = formVals();
+    if (error){
+      btn.disabled = false; btn.textContent = 'Get the recipe'; box.readOnly = false; err.textContent = LINK_ERR[error];
+      write(DRAFT, {id:'', mode, v:{...old, link:url}}); return;
+    }
+    mode = 'type'; write(DRAFT, {id:'', mode, v:{...old, ...r, link:url}}); render(); scrollTo(0,0);
+    toast(!r.steps ? "Couldn't find the method. Add it below." : !r.ingredients ? "Couldn't find the ingredients. Add them below." : 'Got it. Check it over, then save.');
+  },
+  nophoto(){ $('#f-photo').value = ''; $('#photobox').remove(); keepDraft() },
   sort(){
     const raw = $('#f-raw').value; if (!raw.trim()) { toast('Paste a recipe first.'); return }
+    if (HELPER && !/\s/.test(raw.trim()) && linkIn(raw)){ mode = 'link'; write(DRAFT, {id:'', mode, v:{...formVals(), raw:'', url:raw.trim()}}); render(); A.getlink(); return }
     const p = parseRecipe(raw), old = formVals();
     const v = {raw, tags:old.tags||'', title:p.title, serves:p.serves, time:p.time, link:p.link||old.link||'', ingredients:p.ingredients.join('\n'), steps:p.steps.join('\n'), notes:p.notes.join('\n')};
     mode = 'type'; write(DRAFT, {id:'', mode, v}); render(); scrollTo(0,0);
@@ -549,7 +641,7 @@ const A = {
   tag(b){ const e = $('#f-tags'), t = e.value.split(',').map(x=>x.trim()).filter(Boolean), i = t.findIndex(x=>x.toLowerCase()===b.dataset.v.toLowerCase()); i<0 ? t.push(b.dataset.v) : t.splice(i,1); e.value = t.join(', '); keepDraft() },
   cancel(b){
     const id = b.dataset.id, d = read(DRAFT); write(DRAFT, null); leave(id);
-    if (d && (id || F.concat('raw').some(k=>(d.v[k]||'').trim()))) toast('Changes discarded', () => { write(DRAFT, d); go(id?'/edit/'+id:'/new') });
+    if (d && (id || F.concat('raw','url').some(k=>(d.v[k]||'').trim()))) toast('Changes discarded', () => { write(DRAFT, d); go(id?'/edit/'+id:'/new') });
   },
   save(b){
     const v = formVals(), id = b.dataset.id; v.title = (v.title||'').trim();
@@ -583,6 +675,9 @@ document.addEventListener('submit', e => {
   addShop(v); save(); $('#s').value=''; render(); $('#s').focus();
 });
 $('#sheet').addEventListener('click', e => { if (e.target===e.currentTarget) e.currentTarget.close('no') });
+document.addEventListener('keydown', e => { if (e.target.id==='f-url' && e.key==='Enter'){ e.preventDefault(); A.getlink() } });
+// A photo that won't load (offline, or taken down) just disappears
+document.addEventListener('error', e => { if (e.target.classList?.contains('photo')) e.target.hidden = true }, true);
 document.addEventListener('touchstart', ()=>{}, {passive:true});
 render();
 if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(()=>{});

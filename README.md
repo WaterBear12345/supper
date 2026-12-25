@@ -14,6 +14,16 @@ A recipe book and shopping list that installs on an iPhone from a link.
 Open the link in Safari, tap Share, choose "Add to Home Screen", then open it from the icon.
 Install before adding recipes: Safari and the Home Screen app store data separately.
 
+## Recipes from a link
+
+Web apps can't read other websites themselves, so a small Cloudflare Worker (`helper/worker.js`) fetches the page.
+
+1. On dash.cloudflare.com, create a Worker, replace its code with `helper/worker.js`, and deploy it.
+2. Put its `https://….workers.dev/` address in `HELPER` in `index.html`, and change the `CACHE` name in `sw.js`.
+
+The Link option stays hidden until `HELPER` is set. If the app moves to a new address, update `ALLOWED` in the Worker.
+The helper receives the links people paste, and nothing else from the app. Photos load from the original website.
+
 ## Good to know
 
 - Recipes are saved on each person's own phone. Nothing is sent to GitHub.
